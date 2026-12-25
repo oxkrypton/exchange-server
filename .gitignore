@@ -1,0 +1,27 @@
+# OS / Editor
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Build & Test artifacts (Go / C / Python)
+*.o
+*.a
+*.so
+*.dylib
+*.exe
+*.out
+*.test
+*.prof
+__pycache__/
+*.pyc
+
+# Local upstream git cache (managed by Makefile)
+.cache/
+
+# Local runtime data
+*.log
+binlog/
+snapshot/
+data/

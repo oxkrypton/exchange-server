@@ -1,0 +1,166 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include "ut_config.h"
+#include "ut_misc.h"
+static int fails;
+static FILE *out;       /* the stderr of the test: the one of the process takes what ut_config says */
+#define CHECK(c) do { if (!(c)) { fprintf(out, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); fails++; } } while (0)
+static char dir[64];
+static int err_fd;
+static off_t err_seen;
+
+/* the last line ut_config said on stderr, without "config: " */
+static const char *last_error(void)
+{
+    static char last[1024];
+    char buf[8192];
+    off_t end = lseek(err_fd, 0, SEEK_END);
+    if (end > err_seen) {
+        size_t n = (size_t)(end - err_seen) < sizeof(buf) - 1 ? (size_t)(end - err_seen) : sizeof(buf) - 1;
+        ssize_t got = pread(err_fd, buf, n, err_seen);
+        err_seen = end;
+        buf[got > 0 ? got : 0] = '\0';
+        char *nl = strrchr(buf, '\n');
+        if (nl && nl[1] == '\0')
+            *nl = '\0';
+        char *line = strrchr(buf, '\n');
+        line = line ? line + 1 : buf;
+        if (strncmp(line, "config: ", 8) == 0)
+            line += 8;
+        snprintf(last, sizeof(last), "%.*s", (int)sizeof(last) - 1, line);
+    }
+    return last;
+}
+static json_val *parse(const char *text)
+{
+    char path[256];
+    snprintf(path, sizeof path, "%s/cfg_%d.json", dir, getpid());
+    FILE *fp = fopen(path, "w"); fputs(text, fp); fclose(fp);
+    return cfg_load_file(path);
+}
+int main(void)
+{
+    snprintf(dir, sizeof dir, "/tmp/test_config_XXXXXX");
+    if (mkdtemp(dir) == NULL)
+        return 1;
+    out = fdopen(dup(STDERR_FILENO), "w");
+    setvbuf(out, NULL, _IONBF, 0);
+    char errpath[128];
+    snprintf(errpath, sizeof errpath, "%s/stderr", dir);
+    err_fd = open(errpath, O_RDWR | O_CREAT | O_TRUNC, 0644);
+    dup2(err_fd, STDERR_FILENO);
+    char log_dir[128];      /* not there yet */
+    snprintf(log_dir, sizeof log_dir, "%s/cfglog_%d", dir, getpid());
+    char logpath[256];
+    snprintf(logpath, sizeof logpath, "%s/me", log_dir);
+    char text[2048];
+    snprintf(text, sizeof text,
+        "{\n"
+        "  \"log\": { \"path\": \"%s\", \"levels\": \"fatal, error, info\", \"rotate\": \"HOUR\", \"keep\": 3 },\n"
+        "  \"svr\": { \"bind\": [\"tcp@0.0.0.0:7316\", \"seqpacket@/tmp/me.sock\"], \"max_pkg_size\": 1048576,\n"
+        "           \"heartbeat_timeout\": 3.5, \"thread_count\": 4, \"queue_limit\": 1000000, \"reuse_port\": true },\n"
+        "  \"plain\": { \"bind\": \"udp@127.0.0.1:9000\", \"max_pkg_size\": 65536, \"idle_timeout\": 60 },\n"
+        "  \"me\": { \"addr\": [\"tcp@10.0.0.1:7316\", \"tcp@me.local:7316\"], \"max_pkg_size\": 1048576, \"heartbeat_timeout\": 3 },\n"
+        "  \"cli\": { \"bind\": \"tcp@127.0.0.1:7317\" },\n"
+        "  \"fee\": \"0.001\", \"count\": 5, \"big\": 18446744073709551615, \"neg\": -1, \"ratio\": 0.5, \"on\": true\n"
+        "}\n", logpath);
+    json_val *root = parse(text);
+    CHECK(root != NULL);
+
+    nw_log_cfg log; memset(&log, 0, sizeof log);
+    int levels = 0;
+    CHECK(load_cfg_log(root, "log", &log, &levels) == 0);
+    CHECK(strcmp(log.path, logpath) == 0 && log.rotate == NW_LOG_ROTATE_BY_HOUR && log.keep == 3 && log.max_file_count == 100);
+    CHECK(log.max_file_size == 1000 * 1000 * 1000 && log.buffer_size == 0 && !log.thread_id);
+    CHECK(levels == (NW_LOG_FATAL | NW_LOG_ERROR | NW_LOG_INFO));
+
+    rpc_svr_cfg rs; memset(&rs, 0, sizeof rs);
+    CHECK(load_cfg_rpc_svr(root, "svr", &rs) == 0);
+    CHECK(rs.bind_count == 2 && rs.binds[0].sock_type == SOCK_STREAM && rs.binds[1].sock_type == SOCK_SEQPACKET);
+    CHECK(rs.max_pkg_size == 1048576 && rs.heartbeat_timeout == 3.5 && rs.thread_count == 4 && rs.queue_limit == 1000000 && rs.reuse_port);
+
+    nw_svr_cfg ps; memset(&ps, 0, sizeof ps);
+    CHECK(load_cfg_svr(root, "plain", &ps) == 0 && ps.bind_count == 1 && ps.binds[0].sock_type == SOCK_DGRAM && ps.idle_timeout == 60);
+
+    rpc_clt_cfg rc; memset(&rc, 0, sizeof rc);
+    CHECK(load_cfg_rpc_clt(root, "me", &rc) == 0);
+    CHECK(strcmp(rc.name, "me") == 0 && rc.addr_count == 2 && rc.sock_type == SOCK_STREAM && rc.heartbeat_timeout == 3);
+
+    nw_cli_cfg cc; memset(&cc, 0, sizeof cc);
+    CHECK(load_cfg_cli(root, "cli", &cc) == 0 && cc.bind_count == 1);
+
+    /* what the cfg structs point to is the caller's */
+    free(rs.binds);
+    free(ps.binds);
+    free(rc.name);
+    free(rc.addrs);
+    free(cc.binds);
+
+    dec_t fee; int count; uint64_t big; int64_t neg; double ratio; bool on; uint32_t u32; char *s;
+    CHECK(read_cfg_dec(root, "fee", &fee, 3, true, NULL) == 0 && fee.coef == 1 && fee.scale == 3);
+    CHECK(read_cfg_dec(root, "fee", &fee, 6, true, NULL) == 0 && fee.coef == 1000 && fee.scale == 6);
+    CHECK(read_cfg_dec(root, "fee", &fee, 2, true, NULL) < 0 && strstr(last_error(), "more than 2 decimals") != NULL);
+    CHECK(read_cfg_dec(root, "fee", &fee, 19, true, NULL) < 0 && strstr(last_error(), "decimals is not in") != NULL);
+    CHECK(read_cfg_dec(root, "count", &fee, 2, true, NULL) == 0 && fee.coef == 500 && fee.scale == 2);
+    CHECK(read_cfg_dec(root, "missing", &fee, 2, false, "0.25") == 0 && fee.coef == 25 && fee.scale == 2);
+    CHECK(read_cfg_dec(root, "missing", &fee, 1, false, "0.25") < 0 && strstr(last_error(), "default") != NULL);
+    CHECK(read_cfg_dec(root, "ratio", &fee, 3, true, NULL) < 0 && strstr(last_error(), "string") != NULL);
+    CHECK(read_cfg_int(root, "count", &count, true, 0) == 0 && count == 5);
+    CHECK(read_cfg_uint64(root, "big", &big, true, 0) == 0 && big == UINT64_MAX);
+    CHECK(read_cfg_int64(root, "neg", &neg, true, 0) == 0 && neg == -1);
+    CHECK(read_cfg_uint32(root, "neg", &u32, true, 0) < 0 && strstr(last_error(), "out of range") != NULL);
+    CHECK(read_cfg_int(root, "big", &count, true, 0) < 0);
+    CHECK(read_cfg_real(root, "count", &ratio, true, 0) == 0 && ratio == 5);
+    CHECK(read_cfg_bool(root, "on", &on, true, false) == 0 && on);
+    CHECK(read_cfg_bool(root, "count", &on, true, false) < 0);
+    CHECK(read_cfg_str(root, "nope", &s, true, NULL) < 0 && strcmp(last_error(), "nope: required") == 0);
+    CHECK(read_cfg_str(root, "nope", &s, false, "x") == 0 && strcmp(s, "x") == 0); free(s);
+
+    /* errors name the key */
+    json_val *bad = parse("{ \"svr\": { \"bind\": \"tcp@1.2.3.4\", \"max_pkg_size\": 10 },"
+                          "  \"c\": { \"addr\": [\"tcp@1.1.1.1:1\", \"udp@1.1.1.1:2\"], \"max_pkg_size\": 10 },"
+                          "  \"s2\": { \"bind\": \"tcp@1.2.3.4:5\" }, \"log\": { \"path\": \"x\", \"rotate\": \"week\" } }");
+    CHECK(bad != NULL);
+    rpc_svr_cfg b1; memset(&b1, 0, sizeof b1);
+    CHECK(load_cfg_rpc_svr(bad, "svr", &b1) < 0); printf("  %s\n", last_error());
+    CHECK(strncmp(last_error(), "svr.bind: \"tcp@1.2.3.4\"", 23) == 0);
+    nw_clt_cfg b2; memset(&b2, 0, sizeof b2);
+    CHECK(load_cfg_clt(bad, "c", &b2) < 0 && strstr(last_error(), "type") != NULL); printf("  %s\n", last_error());
+    nw_svr_cfg b3; memset(&b3, 0, sizeof b3);
+    CHECK(load_cfg_svr(bad, "s2", &b3) < 0 && strcmp(last_error(), "s2.max_pkg_size: required") == 0); printf("  %s\n", last_error());
+    free(b3.binds);         /* read before the failure */
+    b3.binds = NULL;
+    nw_log_cfg b4; memset(&b4, 0, sizeof b4);
+    int b4_levels = 0;
+    CHECK(load_cfg_log(bad, "log", &b4, &b4_levels) < 0 && strstr(last_error(), "log.rotate") == last_error()); printf("  %s\n", last_error());
+    CHECK(load_cfg_svr(bad, "absent", &b3) < 0); printf("  %s\n", last_error());
+    CHECK(parse("{ \"a\": 1,, }") == NULL); printf("  %s\n", last_error());
+    CHECK(cfg_load_file("/nonexistent/x.json") == NULL); printf("  %s\n", last_error());
+
+    /* the log opens, its directory made: one that can't be is an error */
+    nw_log_cfg b5; memset(&b5, 0, sizeof b5);
+    b5.path = "/dev/null/sub/x";
+    CHECK(init_log_cfg(&b5, levels) < 0 && strstr(last_error(), "log: can't create the directory of /dev/null/sub/x") == last_error()); printf("  %s\n", last_error());
+    CHECK(access(log_dir, F_OK) != 0);
+    CHECK(init_log_cfg(&log, levels) == 0);
+    CHECK(access(log_dir, F_OK) == 0);
+    log_info("config read: fee %s", dec_str(fee, false));
+    nw_log_flush();
+    nw_log_release(nw_log_default);
+    free((char *)log.path);     /* nw_log_create keeps a copy */
+
+    json_free(bad);
+    json_free(root);
+    if (fails == 0) {
+        char cmd[128];
+        snprintf(cmd, sizeof cmd, "rm -rf %s", dir);
+        if (system(cmd) != 0)
+            fprintf(out, "%s is left\n", dir);
+    }
+    printf(fails ? "%d failures\n" : "config tests ok\n", fails);
+    return fails != 0;
+}
